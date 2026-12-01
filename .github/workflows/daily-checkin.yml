@@ -149,6 +149,10 @@ jobs:
           SMTP_USER: ${{ secrets.SMTP_USER }}
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           SMTP_TO: ${{ secrets.SMTP_TO }}
+          # Bark 推送（沿用原仓库的通知渠道）
+          BARK_KEY: ${{ secrets.BARK_KEY }}
+          BARK_GROUP: ${{ secrets.BARK_GROUP }}
+          BARK_TTL: ${{ secrets.BARK_TTL }}
           # 运行配置
           RUN_MODE: 'once'  # 单次运行模式，执行完就退出
           CLEAN_BROWSER: 'true'  # 干净浏览器：不注入 stealth/指纹脚本，Xvfb 有头运行
