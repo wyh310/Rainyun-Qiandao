@@ -458,6 +458,50 @@ class EmailProvider(NotificationProvider):
             logging.error(f"Error sending Email notification: {e}")
             return False
 
+class BarkProvider(NotificationProvider):
+    """Bark 推送渠道（api.day.app）"""
+    MAX_BYTES = 4000      # Bark 单条推送内容不宜过长，留安全余量
+    CONTENT_KEYS = ['summary_markdown', 'summary_html', 'markdown_lite', 'html_lite']
+
+    def __init__(self, bark_key, group=None, ttl=None):
+        # 支持完整 URL 或纯 device key
+        if bark_key.startswith('http://') or bark_key.startswith('https://'):
+            self.url = bark_key.rstrip('/')
+        else:
+            self.url = f"https://api.day.app/{bark_key.strip('/')}"
+        self.group = group or ''
+        self.ttl = ttl
+
+    def send(self, title, context):
+        import requests
+        content = self.select_content(context)
+        # 纯文本更适合 Bark 通知栏展示，去掉 markdown 标记
+        import re
+        plain = re.sub(r'[#*`>\[\]]', '', content).strip()
+        payload = {
+            "title": title,
+            "body": plain,
+            "group": self.group,
+        }
+        if self.ttl:
+            try:
+                payload["ttl"] = int(self.ttl)
+            except (ValueError, TypeError):
+                pass
+        try:
+            logging.info(f"Sending Bark notification ({len(plain.encode('utf-8'))} bytes)")
+            response = requests.post(self.url, json=payload, timeout=30)
+            result = response.json()
+            if result.get('code') == 200:
+                logging.info("Bark notification sent successfully")
+                return True
+            else:
+                logging.error(f"Bark notification failed: {result.get('message')}")
+                return False
+        except Exception as e:
+            logging.error(f"Error sending Bark notification: {e}")
+            return False
+
 class NotificationManager:
     """通知管理器"""
     def __init__(self):
@@ -1995,7 +2039,16 @@ def run_all_accounts():
         if dingtalk_token:
             logger.info("Configuring DingTalk provider...")
             notification_manager.add_provider(DingTalkProvider(dingtalk_token, dingtalk_secret))
-            
+
+        # 注册 Bark
+        bark_key = os.getenv("BARK_KEY")
+        if bark_key:
+            logger.info("Configuring Bark provider...")
+            notification_manager.add_provider(BarkProvider(
+                bark_key,
+                group=os.getenv("BARK_GROUP"),
+                ttl=os.getenv("BARK_TTL"),
+            ))
         # 注册 Email
         smtp_host = os.getenv("SMTP_HOST")
         smtp_port = os.getenv("SMTP_PORT")
