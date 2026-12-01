@@ -49,9 +49,11 @@ jobs:
       TZ: Asia/Shanghai
     
     steps:
-      # 1. 检出代码
+      # 1. 检出代码（完整历史：签到失败自愈时需 merge 上游代码）
       - name: 检出代码
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       # 2. 计算今日日期（按上海时区，与雨云签到周期一致）
       - name: 计算今日日期
@@ -165,7 +167,52 @@ jobs:
           # 截图嵌入策略 (all / failed_only / none)
           SCREENSHOT_MODE: ${{ secrets.SCREENSHOT_MODE || 'failed_only' }}
         run: |
-          xvfb-run -a -s "-screen 0 1280x1024x24" python rainyun.py
+          run_checkin() {
+            xvfb-run -a -s "-screen 0 1280x1024x24" python rainyun.py
+          }
+
+          echo "========== 首次签到 =========="
+          if run_checkin; then
+            echo "首次签到成功，无需自愈"
+            exit 0
+          fi
+
+          # 首次失败：可能是雨云改版/上游发布了新代码。自动同步上游后重试一次。
+          echo "首次签到失败，尝试自动同步上游最新代码后重试..."
+          git remote add upstream https://github.com/LeapYa/Rainyun-Qiandao.git 2>/dev/null || true
+          if ! git fetch upstream main 2>&1; then
+            echo "拉取上游失败，跳过自愈"
+            exit 1
+          fi
+
+          LOCAL=$(git rev-parse HEAD)
+          UPSTREAM=$(git rev-parse upstream/main)
+          BASE=$(git merge-base HEAD upstream/main)
+          if [ "$LOCAL" = "$UPSTREAM" ] || [ "$BASE" = "$UPSTREAM" ]; then
+            echo "已是最新上游版本（无 New commit），失败非代码过期导致，跳过自愈"
+            exit 1
+          fi
+
+          echo "检测到上游有新提交（$BASE -> $UPSTREAM），合并最新代码（保留本地 Bark 定制）..."
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git merge upstream/main -X ours --no-edit -m "chore: auto-sync upstream [skip ci]"; then
+            echo "合并上游失败，跳过自愈"
+            exit 1
+          fi
+
+          # 依赖可能随上游更新变化，重装一次
+          pip install -r requirements.txt --quiet 2>&1 | tail -3 || true
+
+          echo "========== 同步上游后重试签到 =========="
+          if run_checkin; then
+            # 把同步到的上游代码推回 fork，避免下次重复自愈；[skip ci] 防止触发重复签到
+            git push origin HEAD:main || echo "push 失败，不影响本次签到结果"
+            echo "自愈重试成功"
+            exit 0
+          fi
+          echo "自愈重试后仍失败"
+          exit 1
 
       # 11. 签到成功才记录日期，写入后由缓存 post 步骤保存，当天后续运行据此跳过
       - name: 记录今日已签到
