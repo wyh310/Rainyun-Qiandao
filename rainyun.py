@@ -461,7 +461,8 @@ class EmailProvider(NotificationProvider):
 class BarkProvider(NotificationProvider):
     """Bark 推送渠道（api.day.app）"""
     MAX_BYTES = 4000      # Bark 单条推送内容不宜过长，留安全余量
-    CONTENT_KEYS = ['summary_markdown', 'summary_html', 'markdown_lite', 'html_lite']
+    # 优先使用成功/失败分离的专用文案 bark_text，其余作为降级兜底
+    CONTENT_KEYS = ['bark_text', 'summary_markdown', 'summary_html', 'markdown_lite', 'html_lite']
 
     def __init__(self, bark_key, group=None, ttl=None):
         # 支持完整 URL 或纯 device key
@@ -478,8 +479,10 @@ class BarkProvider(NotificationProvider):
         # 纯文本更适合 Bark 通知栏展示，去掉 markdown 标记
         import re
         plain = re.sub(r'[#*`>\[\]]', '', content).strip()
+        # Bark 专用标题：成功/失败分离的 bark_title，缺省回退到通用 title
+        bark_title = context.get('bark_title') or title
         payload = {
-            "title": title,
+            "title": bark_title,
             "body": plain,
             "group": self.group,
         }
@@ -2090,6 +2093,25 @@ def run_all_accounts():
                 'summary_html':      generate_summary_report(final_results, fmt='html'),
                 'summary_markdown':  generate_summary_report(final_results, fmt='markdown'),
             }
+
+            # Bark 专用：成功/失败分开的精简文案
+            #   全部成功 → 「签到成功 + 积分余额」
+            #   存在失败 → 「签到失败 + 原因」
+            ok_results = [r for r in final_results if r and r.get('status')]
+            fail_results = [r for r in final_results if r and not r.get('status')]
+            if fail_results:
+                fail_reasons = '；'.join(
+                    f"{r.get('username', '账号')}: {r.get('msg', '未知原因')}" for r in fail_results
+                )
+                context['bark_title'] = '❌ 雨云签到失败'
+                context['bark_text'] = f"签到失败\n原因：{fail_reasons}"
+                if ok_results:
+                    ok_points = '、'.join(str(r.get('points', 0)) for r in ok_results)
+                    context['bark_text'] += f"\n（另有 {len(ok_results)} 个账号签到成功：{ok_points} 积分）"
+            else:
+                points_total = sum(int(r.get('points', 0) or 0) for r in ok_results)
+                context['bark_title'] = '✅ 雨云签到成功'
+                context['bark_text'] = f"签到成功\n积分余额：{points_total} 积分"
             
             # 记录各版本大小，便于调试
             for key, content in context.items():
