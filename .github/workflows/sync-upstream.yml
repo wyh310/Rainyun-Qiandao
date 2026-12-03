@@ -8,7 +8,7 @@ name: 同步上游仓库
 
 on:
   schedule:
-    - cron: '30 22 * * *'
+    - cron: '33 22 * * *'
   workflow_dispatch:
 
 permissions:
