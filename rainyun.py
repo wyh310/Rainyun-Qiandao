@@ -2658,97 +2658,50 @@ def click_cap_trigger(driver, wait_seconds, logger_adapter):
     return False
 
 
-def click_human_verify_box(driver, logger_adapter):
-    """点击雨云新版「人机验证 → 点击验证」方框（2026-12 新增）。
+def dump_captcha_dom(driver, logger_adapter, tag=""):
+    """失败时 dump 验证区域的 DOM（含 Shadow DOM）到日志，用于诊断雨云改版。
 
-    点选签到奖励后会弹出「人机验证」层，需点其中「点击验证」方框才会触发
-    真正的 PoW / 验证码；不点则页面永远不出现「已领取」，60 秒轮询超时。
-    兼容普通 DOM、Shadow DOM 与同域 iframe；找不到时输出页面文字诊断。
+    雨云的「人机验证 / 点击验证」在 <cap-widget> 的 open shadow DOM 内，
+    普通 innerText 看不到，必须专门读取 shadowRoot.innerHTML 才能定位结构。
     """
-    modules = import_selenium_modules()
-    By = modules['By']
-
-    FIND_JS = r"""
-        const KEY = '点击验证';
-        function pick(root, depth) {
-            const found = [];
-            let all;
-            try { all = Array.from(root.querySelectorAll('*')); } catch (e) { return null; }
-            for (const el of all) {
-                let txt = '';
-                try { txt = (el.innerText || el.textContent || '').trim(); } catch (e) {}
-                if (!txt || txt.indexOf(KEY) < 0 || txt.length > 40) continue;
-                let r, st;
-                try { r = el.getBoundingClientRect(); st = window.getComputedStyle(el); } catch (e) { continue; }
-                if (!r || r.width <= 0 || r.height <= 0) continue;
-                if (st && (st.display === 'none' || st.visibility === 'hidden')) continue;
-                let score = txt.length;
-                const tag = (el.tagName || '').toLowerCase();
-                if (tag === 'button' || tag === 'input' || tag === 'label') score -= 100;
-                if (el.getAttribute && el.getAttribute('role') === 'button') score -= 80;
-                const cls = String(el.className || '').toLowerCase();
-                if (/btn|button|verify|captcha|check|confirm/.test(cls)) score -= 60;
-                if (st && st.cursor === 'pointer') score -= 40;
-                found.push({el: el, txt: txt, score: score});
-            }
-            if (found.length) {
-                found.sort(function(a, b) { return a.score - b.score; });
-                try { found[0].el.click(); } catch (e) { return 'error:' + e.message; }
-                return 'clicked:' + found[0].txt;
-            }
-            for (const el of all) {
-                if (el.shadowRoot) {
-                    const got = pick(el.shadowRoot, depth + 1);
-                    if (got) return got;
-                }
-            }
-            return null;
+    JS = r"""
+        const out = {capWidgets: [], verifyEls: [], iframes: [], bodyTail: ''};
+        // 1. cap-widget 的 shadow DOM 全文
+        const widgets = Array.from(document.querySelectorAll('cap-widget'));
+        for (const w of widgets) {
+            let html = '', text = '';
+            try { html = w.shadowRoot ? w.shadowRoot.innerHTML : '(no shadowRoot)'; } catch (e) { html = 'ERR:' + e.message; }
+            try { text = w.shadowRoot ? (w.shadowRoot.textContent || '').replace(/\s+/g, ' ').trim() : ''; } catch (e) {}
+            out.capWidgets.push({html: html.slice(0, 4000), text: text.slice(0, 500)});
         }
-        return pick(document, 0);
+        // 2. 页面上含验证/captcha/点击 关键词的可见元素
+        const kws = ['验证', 'captcha', '点击', 'confirm', 'verify'];
+        const all = Array.from(document.querySelectorAll('*'));
+        for (const el of all) {
+            let txt = '';
+            try { txt = (el.innerText || el.textContent || '').trim(); } catch (e) {}
+            if (!txt || txt.length > 60) continue;
+            if (!kws.some(function(k) { return txt.indexOf(k) >= 0; })) continue;
+            let r; try { r = el.getBoundingClientRect(); } catch (e) { continue; }
+            if (!r || r.width <= 0 || r.height <= 0) continue;
+            out.verifyEls.push({tag: el.tagName, cls: String(el.className || '').slice(0, 80),
+                                txt: txt.slice(0, 60)});
+        }
+        out.verifyEls = out.verifyEls.slice(0, 20);
+        // 3. iframe 列表
+        for (const f of Array.from(document.querySelectorAll('iframe'))) {
+            out.iframes.push({id: (f.id || '').slice(0, 40), src: (f.src || '').slice(0, 120)});
+        }
+        out.iframes = out.iframes.slice(0, 10);
+        try { out.bodyTail = (document.body.innerText || '').replace(/\s+/g, ' ').slice(-300); } catch (e) {}
+        return out;
     """
-
     try:
-        result = driver.execute_script(FIND_JS)
-        if isinstance(result, str) and result.startswith('clicked'):
-            logger_adapter.info(f"已点击人机验证「{result}」方框，等待后续 PoW/验证码")
-            return True
+        data = driver.execute_script(JS)
+        import json as _json
+        logger_adapter.info(f"=== DOM 诊断 {tag} ===" + _json.dumps(data, ensure_ascii=False))
     except Exception as exc:
-        logger_adapter.info(f"查找点击验证方框异常: {type(exc).__name__}")
-
-    # 同域 iframe 内再试一次
-    try:
-        frames = driver.find_elements(By.TAG_NAME, "iframe")
-        for i in range(len(frames)):
-            driver.switch_to.default_content()
-            try:
-                driver.switch_to.frame(frames[i])
-            except Exception:
-                continue
-            try:
-                r = driver.execute_script(FIND_JS)
-                if isinstance(r, str) and r.startswith('clicked'):
-                    logger_adapter.info(f"已点击 iframe 内人机验证「{r}」方框")
-                    driver.switch_to.default_content()
-                    return True
-            except Exception:
-                pass
-    except Exception:
-        pass
-    finally:
-        try:
-            driver.switch_to.default_content()
-        except Exception:
-            pass
-
-    diag = ""
-    try:
-        diag = driver.execute_script(
-            "return (document.body && document.body.innerText || '').replace(/\s+/g,' ').slice(0,400)"
-        )
-    except Exception:
-        pass
-    logger_adapter.info(f"未发现「点击验证」方框（页面文字: {diag}）")
-    return False
+        logger_adapter.info(f"DOM 诊断失败: {type(exc).__name__}: {exc}")
 
 
 def save_cookies(driver, account_id):
@@ -3313,9 +3266,6 @@ def run_checkin(account_user=None, account_pwd=None, reuse_proxy=None, failed_pr
                 # 雨云 2026-12 起 Cap 改为点击触发模式：点完奖励后需点击页面里的
                 # Cap 验证按钮才开始 PoW；隐形自动模式找不到按钮，按原流程走
                 click_cap_trigger(driver, 10, logger_adapter)
-                # 雨云 2026-12 新增「人机验证 → 点击验证」弹窗，需单独点一下方框
-                # 才会触发 PoW / 验证码；不点则页面永远不出现「已领取」
-                click_human_verify_box(driver, logger_adapter)
                 if wait_captcha_or_modal(driver, timeout) == "captcha":
                     logger_adapter.info("处理验证码")
                     solve_visible_captcha()
@@ -3381,6 +3331,8 @@ def run_checkin(account_user=None, account_pwd=None, reuse_proxy=None, failed_pr
                 logger_adapter.warning("等待签到完成中...")
             else:
                 if not captcha_done:
+                    # 诊断：失败瞬间 dump 验证区域 DOM（含 shadow DOM），定位雨云新弹窗结构
+                    dump_captcha_dom(driver, logger_adapter, "签到超时")
                     # 既没处理验证码也没确认“已领取/已完成”，奖励必然未领取，抛错走重试
                     raise TimeoutException("轮询 60 秒未确认签到完成（验证码未触发且未见已领取）")
                 logger_adapter.warning("轮询等待签到完成超时（60秒），验证码已通过，继续后续流程")
