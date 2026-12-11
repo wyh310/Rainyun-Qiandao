@@ -2658,6 +2658,99 @@ def click_cap_trigger(driver, wait_seconds, logger_adapter):
     return False
 
 
+def click_human_verify_box(driver, logger_adapter):
+    """点击雨云新版「人机验证 → 点击验证」方框（2026-12 新增）。
+
+    点选签到奖励后会弹出「人机验证」层，需点其中「点击验证」方框才会触发
+    真正的 PoW / 验证码；不点则页面永远不出现「已领取」，60 秒轮询超时。
+    兼容普通 DOM、Shadow DOM 与同域 iframe；找不到时输出页面文字诊断。
+    """
+    modules = import_selenium_modules()
+    By = modules['By']
+
+    FIND_JS = r"""
+        const KEY = '点击验证';
+        function pick(root, depth) {
+            const found = [];
+            let all;
+            try { all = Array.from(root.querySelectorAll('*')); } catch (e) { return null; }
+            for (const el of all) {
+                let txt = '';
+                try { txt = (el.innerText || el.textContent || '').trim(); } catch (e) {}
+                if (!txt || txt.indexOf(KEY) < 0 || txt.length > 40) continue;
+                let r, st;
+                try { r = el.getBoundingClientRect(); st = window.getComputedStyle(el); } catch (e) { continue; }
+                if (!r || r.width <= 0 || r.height <= 0) continue;
+                if (st && (st.display === 'none' || st.visibility === 'hidden')) continue;
+                let score = txt.length;
+                const tag = (el.tagName || '').toLowerCase();
+                if (tag === 'button' || tag === 'input' || tag === 'label') score -= 100;
+                if (el.getAttribute && el.getAttribute('role') === 'button') score -= 80;
+                const cls = String(el.className || '').toLowerCase();
+                if (/btn|button|verify|captcha|check|confirm/.test(cls)) score -= 60;
+                if (st && st.cursor === 'pointer') score -= 40;
+                found.push({el: el, txt: txt, score: score});
+            }
+            if (found.length) {
+                found.sort(function(a, b) { return a.score - b.score; });
+                try { found[0].el.click(); } catch (e) { return 'error:' + e.message; }
+                return 'clicked:' + found[0].txt;
+            }
+            for (const el of all) {
+                if (el.shadowRoot) {
+                    const got = pick(el.shadowRoot, depth + 1);
+                    if (got) return got;
+                }
+            }
+            return null;
+        }
+        return pick(document, 0);
+    """
+
+    try:
+        result = driver.execute_script(FIND_JS)
+        if isinstance(result, str) and result.startswith('clicked'):
+            logger_adapter.info(f"已点击人机验证「{result}」方框，等待后续 PoW/验证码")
+            return True
+    except Exception as exc:
+        logger_adapter.info(f"查找点击验证方框异常: {type(exc).__name__}")
+
+    # 同域 iframe 内再试一次
+    try:
+        frames = driver.find_elements(By.TAG_NAME, "iframe")
+        for i in range(len(frames)):
+            driver.switch_to.default_content()
+            try:
+                driver.switch_to.frame(frames[i])
+            except Exception:
+                continue
+            try:
+                r = driver.execute_script(FIND_JS)
+                if isinstance(r, str) and r.startswith('clicked'):
+                    logger_adapter.info(f"已点击 iframe 内人机验证「{r}」方框")
+                    driver.switch_to.default_content()
+                    return True
+            except Exception:
+                pass
+    except Exception:
+        pass
+    finally:
+        try:
+            driver.switch_to.default_content()
+        except Exception:
+            pass
+
+    diag = ""
+    try:
+        diag = driver.execute_script(
+            "return (document.body && document.body.innerText || '').replace(/\s+/g,' ').slice(0,400)"
+        )
+    except Exception:
+        pass
+    logger_adapter.info(f"未发现「点击验证」方框（页面文字: {diag}）")
+    return False
+
+
 def save_cookies(driver, account_id):
     """保存当前账号的 Cookie 到本地文件"""
     import json
@@ -3220,6 +3313,9 @@ def run_checkin(account_user=None, account_pwd=None, reuse_proxy=None, failed_pr
                 # 雨云 2026-12 起 Cap 改为点击触发模式：点完奖励后需点击页面里的
                 # Cap 验证按钮才开始 PoW；隐形自动模式找不到按钮，按原流程走
                 click_cap_trigger(driver, 10, logger_adapter)
+                # 雨云 2026-12 新增「人机验证 → 点击验证」弹窗，需单独点一下方框
+                # 才会触发 PoW / 验证码；不点则页面永远不出现「已领取」
+                click_human_verify_box(driver, logger_adapter)
                 if wait_captcha_or_modal(driver, timeout) == "captcha":
                     logger_adapter.info("处理验证码")
                     solve_visible_captcha()
