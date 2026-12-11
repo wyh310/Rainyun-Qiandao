@@ -2593,16 +2593,46 @@ def click_cap_trigger(driver, wait_seconds, logger_adapter):
     """
     modules = import_selenium_modules()
     By = modules['By']
-    CLICK_JS = """
+    ActionChains = modules['ActionChains']
+    STATE_JS = """
         const host = arguments[0];
         const root = host.shadowRoot;
         if (!root) return 'no-shadow-root';
         const t = root.querySelector('.captcha-trigger');
         if (!t) return 'no-trigger';
         if (t.hasAttribute('disabled')) return 'disabled';
-        t.click();
-        return 'clicked';
+        return 'ready';
     """
+
+    def real_click(host):
+        """用 Selenium 原生鼠标事件真实点击 shadow DOM 内的触发按钮。
+
+        雨云 2026-12 的人机验证要求 isTrusted=true 的真实点击；JS 的
+        element.click() 合成事件点击后 widget 会消失但验证不通过，
+        必须用 ActionChains 产生可信点击。
+        """
+        try:
+            state = driver.execute_script(STATE_JS, host)
+        except Exception as exc:
+            return f"error:{type(exc).__name__}"
+        if state != "ready":
+            return state
+        try:
+            driver.execute_script(
+                "arguments[0].scrollIntoView({block:'center', inline:'center'});", host)
+            trigger = host.shadow_root.find_element(By.CSS_SELECTOR, ".captcha-trigger")
+            ActionChains(driver).move_to_element(trigger).click().perform()
+            return "clicked-real"
+        except Exception:
+            # shadow_root 定位失败时，退回对宿主元素真实点击（点在其中心）
+            try:
+                driver.execute_script(
+                    "arguments[0].scrollIntoView({block:'center', inline:'center'});", host)
+                ActionChains(driver).move_to_element(host).click().perform()
+                return "clicked-host"
+            except Exception as exc:
+                return f"error:{type(exc).__name__}"
+
     deadline = time.time() + wait_seconds
     last_state = None
     while time.time() < deadline:
@@ -2612,12 +2642,9 @@ def click_cap_trigger(driver, wait_seconds, logger_adapter):
         except Exception:
             pass
         for w in widgets:
-            try:
-                last_state = driver.execute_script(CLICK_JS, w)
-            except Exception as exc:
-                last_state = f"error:{type(exc).__name__}"
-            if last_state == "clicked":
-                logger_adapter.info("已点击 Cap 点击验证按钮，等待 PoW 计算")
+            last_state = real_click(w)
+            if last_state in ("clicked-real", "clicked-host"):
+                logger_adapter.info(f"已真实点击 Cap 点击验证按钮（{last_state}），等待 PoW 计算")
                 return True
         time.sleep(0.4)
 
@@ -2626,14 +2653,14 @@ def click_cap_trigger(driver, wait_seconds, logger_adapter):
         iframe_count = len(driver.find_elements(By.TAG_NAME, "iframe"))
         for idx in range(iframe_count):
             driver.switch_to.default_content()
-            driver.switch_to.frame(idx)
+            try:
+                driver.switch_to.frame(idx)
+            except Exception:
+                continue
             for w in driver.find_elements(By.CSS_SELECTOR, "cap-widget"):
-                try:
-                    state = driver.execute_script(CLICK_JS, w)
-                except Exception:
-                    state = None
-                if state == "clicked":
-                    logger_adapter.info("已点击 iframe 内的 Cap 点击验证按钮，等待 PoW 计算")
+                state = real_click(w)
+                if state in ("clicked-real", "clicked-host"):
+                    logger_adapter.info(f"已真实点击 iframe 内的 Cap 点击验证按钮（{state}）")
                     return True
     except Exception:
         pass
